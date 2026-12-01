@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import Any
 
 from . import config
@@ -38,10 +39,14 @@ class Trace:
     """Accumulates one product's trace; write() persists it and (if verbose)
     prints a human-readable version to stdout."""
 
-    def __init__(self, item_id: str, name: str, verbose: bool = False) -> None:
+    def __init__(self, item_id: str, name: str, verbose: bool = False,
+                 traces_dir: Path | None = None) -> None:
         self.item_id = item_id
         self.name = name
         self.verbose = verbose
+        # A second attempt writes to a staging dir so the live trace -- which
+        # the app's flags are derived from -- is only replaced if it wins.
+        self.traces_dir = traces_dir or TRACES_DIR
         self.stages: dict[str, Any] = {"id": item_id, "name": name}
         if verbose:
             print(f"\n{'=' * 100}\n[{item_id}] {name}\n{'=' * 100}")
@@ -55,8 +60,8 @@ class Trace:
 
     def write(self) -> None:
         try:
-            TRACES_DIR.mkdir(parents=True, exist_ok=True)
-            path = TRACES_DIR / f"{self.item_id}.json"
+            self.traces_dir.mkdir(parents=True, exist_ok=True)
+            path = self.traces_dir / f"{self.item_id}.json"
             path.write_text(json.dumps(self.stages, indent=2, sort_keys=False, default=str))
         except OSError as exc:  # tracing must never break the pipeline
             log.warning("failed to write trace for %r: %s", self.name, exc)

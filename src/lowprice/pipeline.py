@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config, tracelog
-from .phase1 import gate, process, search, verify
+from .phase1 import gate, process, query_enhance, search, verify
 from .phase1.normalize import normalize_name, score_candidate
 from .tracelog import Trace
 
@@ -129,6 +129,11 @@ def process_product(
     csv_pack: str = "",
     csv_size: str = "",
     verbose: bool = False,
+    wide: bool = False,
+    prior: dict[str, Any] | None = None,
+    library_dir: Path | None = None,
+    traces_dir: Path | None = None,
+    queries_override: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the exact per-product flow: normalize -> search -> prefilter -> score
     -> verify -> deterministic gate -> tier -> resize.
@@ -136,9 +141,19 @@ def process_product(
     Every stage is recorded to a Trace (always written to
     work/traces/<id>.json; also printed live if verbose=True) so the full
     catalogue-row-to-decision path — including the exact Gemini prompts and raw
-    response — can be inspected after any run."""
+    response — can be inspected after any run.
+
+    wide=True is the second-attempt mode (resource_issues.py): a text model
+    adds retail-style queries aimed at what went wrong last time (`prior`:
+    the earlier status, reason and flags), every query's results are merged,
+    and up to ENHANCED_MAX_VERIFY candidates go to the vision model. The
+    judging rubric, gate and thresholds are unchanged -- only the pool of
+    photos to choose from is wider.
+
+    library_dir/traces_dir redirect the image and trace, so a second attempt
+    can be compared with the live result before it replaces anything."""
     base_record = {"id": item_id, "name": name}
-    trace = Trace(item_id, name, verbose=verbose)
+    trace = Trace(item_id, name, verbose=verbose, traces_dir=traces_dir)
     pack_count = int(csv_pack) if csv_pack.isdigit() else 1
 
     try:
@@ -154,8 +169,28 @@ def process_product(
             tokens=product.tokens,
         )
 
+        queries = [product.query]
+        hits_per_query: list[int] = []
+        query_errors: list[str] = []
+        if wide and queries_override is not None:
+            # compare_methods.py: search exactly these, as the other method did
+            queries = list(queries_override)
+            trace.log_stage("query_enhance", override=True, queries=queries)
+        elif wide:
+            enhancer_trace: dict[str, Any] = {}
+            if not mock:
+                queries += query_enhance.enhance_queries(
+                    name, product.query, unit_size=csv_size, pack_count=pack_count,
+                    prior=prior, trace_out=enhancer_trace,
+                )
+            trace.log_stage("query_enhance", **enhancer_trace)
+
         try:
-            candidates = search.get_candidates(product.query, mock=mock)
+            if wide:
+                candidates, hits_per_query = search.get_candidates_multi(
+                    queries, mock=mock, errors_out=query_errors)
+            else:
+                candidates = search.get_candidates(product.query, mock=mock)
         except search.SearchError as exc:
             log.warning("search failed for %r: %s", name, exc)
             trace.log_stage("search", error=str(exc))
@@ -164,6 +199,9 @@ def process_product(
         trace.log_stage(
             "search",
             query=product.query,
+            queries=queries,
+            hits_per_query=hits_per_query,
+            query_errors=query_errors,
             candidate_count=len(candidates),
             candidates=[
                 {"url": c.url, "source": c.source, "width": c.width, "height": c.height, "title": c.title}
@@ -187,7 +225,7 @@ def process_product(
         # Every candidate goes to the model, in the order the search engine
         # returned them. Text scoring is recorded for diagnostics but no longer
         # decides anything — the model looks at all the pictures and picks.
-        to_verify = filtered[: config.MAX_VERIFY]
+        to_verify = filtered[: config.ENHANCED_MAX_VERIFY if wide else config.MAX_VERIFY]
         trace.log_stage(
             "score_and_rank",
             ranked=[
@@ -247,77 +285,141 @@ def process_product(
             best_index_after_gate=verdict.best_index,
         )
 
+        if wide and not mock and verdict.best_index is not None:
+            try:
+                _confirm_choice(verdict, jpeg_images, product.original, csv_size, pack_count, trace)
+            except verify.VerifyError as exc:
+                log.warning("confirmation failed for %r: %s", name, exc)
+                return {**base_record, "status": "error", "confidence": 0.0, "source": "", "image": "", "reason": str(exc)}
+
         if not mock:
             time.sleep(config.SLEEP_BETWEEN)
 
-        if verdict.best_index is None:
-            trace.log_stage("decision", status="no_match", reason=verdict.reason or "no verified candidates")
-            return {**base_record, "status": "no_match", "confidence": 0.0, "source": "", "image": "", "reason": verdict.reason or "no verified candidates"}
+        best_candidate = (downloaded_candidates[verdict.best_index]
+                          if verdict.best_index is not None else None)
+        return decide(base_record, verdict, best_candidate, trace, library_dir)
+    finally:
+        trace.write()
 
-        best_score = verdict.score
-        best_candidate = downloaded_candidates[verdict.best_index]
-        chosen = verdict.chosen or {}
-        tier = chosen.get("tier") or 0
 
-        # Confidence sets the floor; the representation tier caps the ceiling,
-        # so a "pack only" shot always gets a human glance.
-        if best_score >= config.AUTO_ACCEPT:
-            status = "accepted"
-        elif best_score >= config.REVIEW_LOW:
-            status = "review"
-        else:
-            trace.log_stage(
-                "decision",
-                status="no_match",
-                best_candidate_url=best_candidate.url,
-                score=round(best_score, 3),
-                tier=tier,
-                reason=verdict.reason or "below review threshold",
-            )
-            return {
-                **base_record,
-                "status": "no_match",
-                "confidence": round(best_score, 3),
-                "source": best_candidate.source,
-                "image": "",
-                "reason": verdict.reason or "below review threshold",
-            }
+def decide(base_record: dict[str, Any], verdict, best_candidate, trace: Trace,
+           library_dir: Path | None = None, raw: bytes | None = None) -> dict[str, Any]:
+    """Verdict -> status, saved image and manifest record. Shared by the
+    normal flow and grid_pipeline so both apply the same thresholds and tier
+    ceilings. `raw` is the chosen photo's original bytes, if already in
+    hand; otherwise it is downloaded again."""
+    item_id, name = base_record["id"], base_record["name"]
+    if verdict.best_index is None:
+        trace.log_stage("decision", status="no_match", reason=verdict.reason or "no verified candidates")
+        return {**base_record, "status": "no_match", "confidence": 0.0, "source": "", "image": "", "reason": verdict.reason or "no verified candidates"}
 
-        tier_ceiling = config.TIER_MAX_STATUS.get(tier)
-        if tier_ceiling == "review" and status == "accepted":
-            status = "review"
+    best_score = verdict.score
+    chosen = verdict.chosen or {}
+    tier = chosen.get("tier") or 0
 
-        output_path = config.LIBRARY_DIR / f"{item_id}.jpg"
-        try:
-            raw = process.download_image(best_candidate)
-            process.resize_to_square(raw, output_path)
-        except process.ProcessError as exc:
-            log.warning("resize failed for %r: %s", name, exc)
-            trace.log_stage("decision", status="error", reason=str(exc))
-            return {**base_record, "status": "error", "confidence": round(best_score, 3), "source": best_candidate.source, "image": "", "reason": str(exc)}
-
+    # Confidence sets the floor; the representation tier caps the ceiling,
+    # so a "pack only" shot always gets a human glance.
+    if best_score >= config.AUTO_ACCEPT:
+        status = "accepted"
+    elif best_score >= config.REVIEW_LOW:
+        status = "review"
+    else:
         trace.log_stage(
             "decision",
-            status=status,
+            status="no_match",
             best_candidate_url=best_candidate.url,
             score=round(best_score, 3),
             tier=tier,
-            output_path=str(output_path.relative_to(config.BASE_DIR)),
-            reason=verdict.reason,
+            reason=verdict.reason or "below review threshold",
         )
-
         return {
-            "id": item_id,
-            "name": name,
-            "status": status,
+            **base_record,
+            "status": "no_match",
             "confidence": round(best_score, 3),
-            "tier": tier,
             "source": best_candidate.source,
-            "image": str(output_path.relative_to(config.BASE_DIR)),
-            "reason": verdict.reason,
+            "image": "",
+            "reason": verdict.reason or "below review threshold",
         }
-    finally:
-        trace.write()
+
+    tier_ceiling = config.TIER_MAX_STATUS.get(tier)
+    if tier_ceiling == "review" and status == "accepted":
+        status = "review"
+
+    output_path = (library_dir or config.LIBRARY_DIR) / f"{item_id}.jpg"
+    try:
+        if raw is None:
+            raw = process.download_image(best_candidate)
+        process.resize_to_square(raw, output_path)
+    except process.ProcessError as exc:
+        log.warning("resize failed for %r: %s", name, exc)
+        trace.log_stage("decision", status="error", reason=str(exc))
+        return {**base_record, "status": "error", "confidence": round(best_score, 3), "source": best_candidate.source, "image": "", "reason": str(exc)}
+
+    trace.log_stage(
+        "decision",
+        status=status,
+        best_candidate_url=best_candidate.url,
+        score=round(best_score, 3),
+        tier=tier,
+        output_path=str(output_path.relative_to(config.BASE_DIR)),
+        reason=verdict.reason,
+    )
+
+    return {
+        "id": item_id,
+        "name": name,
+        "status": status,
+        "confidence": round(best_score, 3),
+        "tier": tier,
+        "source": best_candidate.source,
+        "image": str(output_path.relative_to(config.BASE_DIR)),
+        "reason": verdict.reason,
+    }
+
+
+CONFIRM_MAX_TRIES = 3
+
+
+def _confirm_choice(verdict, jpeg_images: list[bytes], name: str, unit_size: str,
+                    pack_count: int, trace: Trace) -> None:
+    """Re-check the pick on its own, falling back to the next eligible photo.
+
+    Wide runs judge up to 20 photos in one call, and on one of those the
+    model's notes described a correct front-of-bag photo while its pick
+    pointed at the back of the bag. Each try shows the model a single photo,
+    so its answer can only be about that photo. A fallback must also pass the
+    deterministic gate. If nothing confirms, the choice is revoked: no image
+    beats a wrong one. Mutates `verdict` in place.
+    """
+    first = verdict.best_index
+    original_confidence = verdict.confidence
+    attempts: list[dict[str, Any]] = []
+    for idx in verify.confirmation_order(verdict)[:CONFIRM_MAX_TRIES]:
+        if not 0 <= idx < len(jpeg_images):
+            continue
+        verdict.best_index = idx
+        ok, why = gate.check(verdict, unit_size, pack_count)
+        if not ok:
+            attempts.append({"index": idx, "gate": why})
+            continue
+        result = verify.confirm_choice(name, jpeg_images[idx], unit_size, pack_count)
+        attempts.append({"index": idx, **result.model_dump()})
+        if result.shows_front and result.same_product:
+            verdict.confidence = min(original_confidence, result.confidence)
+            if idx != first:
+                chosen = verdict.chosen or {}
+                verdict.reason = (f"tier {chosen.get('tier')}: {chosen.get('reason')} "
+                                  f"(first pick, candidate {first}, failed single-photo confirmation)")
+            trace.log_stage("confirm", attempts=attempts, chosen=idx)
+            return
+    verdict.best_index = None
+    verdict.confidence = 0.0
+    verdict.reason = "no pick survived single-photo confirmation: " + "; ".join(
+        f"c{a['index']}: " + (a.get("gate") or f"front={a.get('shows_front')} "
+                                            f"same={a.get('same_product')} saw {a.get('seen')!r}")
+        for a in attempts
+    )[:400]
+    trace.log_stage("confirm", attempts=attempts, chosen=None)
 
 
 def run(csv_path: Path, mock: bool, limit: int | None, redo: bool, verbose: bool = False,

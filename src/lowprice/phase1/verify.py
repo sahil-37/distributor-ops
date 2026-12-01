@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 import time
 from dataclasses import asdict, dataclass
 
@@ -40,6 +41,9 @@ _RETRYABLE_MARKERS = (
     "Deadline expired", "timed out", "timeout",
     "Can't assign requested address", "Connection reset", "Connection aborted",
     "Errno 49", "Errno 54", "Errno 104",
+    # A dropped keep-alive connection: one occurred mid-run on 2026-10-22 and
+    # turned a product into an `error` row with no retry attempted.
+    "Broken pipe", "Errno 32",
 )
 
 
@@ -206,6 +210,12 @@ instead). Never invent a mismatch out of missing detail.
                  even when the product itself is exactly right. Judge the
                  photograph, not the packaging: promotional artwork printed on
                  the carton does not fail this gate.
+                 The photo must also SHOW THE PRODUCT, from the front, the way
+                 a shopper sees it on the shelf. A barcode or shelf label, a
+                 text card listing the product name, a nutrition or
+                 ingredients panel, or the back of the pack is not a product
+                 photo and fails this gate, however exactly its text matches
+                 the catalogue row.
 
 ===================================================================
 STEP 3 — RANK the eligible candidates. Assign each a representation tier.
@@ -304,6 +314,11 @@ You are shown {n} candidate images, labeled candidate_0 through \
 candidate_{n_minus_1}, in that order. Follow steps 1-5 and return only the JSON."""
 
 
+CLOSEUP_ADDENDUM = """
+
+Each candidate is shown as its full photo followed by {k} close-up crops of that SAME photo, enlarged so the small print can be read. The close-ups are not separate candidates: judge each candidate as one photo, using its close-ups to read the variant, size and pack count. Record those readings in detected_flavour, detected_unit_size and detected_pack_count, and copy the text you read into label_text. Judge photo quality, background and overlays from the full photo only."""
+
+
 class RequiredAttrs(BaseModel):
     """What the product list says this product must be."""
     flavour: str = Field(description="the flavour/variant required by the product name")
@@ -349,6 +364,23 @@ class GeminiVerdict(BaseModel):
     confidence: float
 
 
+class DetailedObservation(CandidateObservation):
+    """Close-up mode: the model also copies out the label text it read, so
+    the trace shows what its size/variant/pack judgements rest on."""
+    label_text: str = Field(
+        default="",
+        description="brand, variant, size and pack-count text read off this "
+                    "candidate's packaging, copied as printed; empty if none legible",
+    )
+
+
+class DetailedGeminiVerdict(BaseModel):
+    required: RequiredAttrs
+    candidates: list[DetailedObservation]
+    best_index: int | None = None
+    confidence: float
+
+
 @dataclass
 class Verdict:
     """What the pipeline consumes. `observations` keeps the full per-candidate
@@ -386,18 +418,23 @@ class VerifyError(Exception):
 
 
 _client: genai.Client | None = None
+_client_lock = threading.Lock()
 
 
 def _get_client() -> genai.Client:
+    # Locked: grid mode calls this from several threads at once, and without
+    # the lock two of them could each build a client, one would be dropped
+    # and closed mid-request ("the client has been closed").
     global _client
-    if _client is None:
-        if not config.GEMINI_API_KEY:
-            raise VerifyError(
-                "GEMINI_API_KEY not set. Use --mock for offline runs, "
-                "or configure credentials per README."
-            )
-        _client = genai.Client(api_key=config.GEMINI_API_KEY)
-    return _client
+    with _client_lock:
+        if _client is None:
+            if not config.GEMINI_API_KEY:
+                raise VerifyError(
+                    "GEMINI_API_KEY not set. Use --mock for offline runs, "
+                    "or configure credentials per README."
+                )
+            _client = genai.Client(api_key=config.GEMINI_API_KEY)
+        return _client
 
 
 def _jpeg_bytes_to_image(jpeg_bytes: bytes) -> Image.Image:
@@ -419,12 +456,62 @@ def _summarize(parsed: GeminiVerdict) -> str:
     return "no eligible candidates"
 
 
+def build_contents(
+    product_name: str,
+    jpeg_images: list[bytes],
+    unit_size: str = "",
+    pack_count: int = 1,
+    closeups: list[list[bytes]] | None = None,
+) -> tuple[str, list[tuple[str, bytes]], type[BaseModel]]:
+    """(user prompt, [(label, jpeg)] in send order, response schema).
+
+    Shared by the normal call and the batch request builder so both send
+    exactly the same thing. With close-ups (grid mode), each candidate's full
+    photo is followed by enlarged crops of itself and the schema adds
+    label_text; without them the request is the original one."""
+    user_prompt = USER_PROMPT.format(
+        name=product_name, unit_size=unit_size, pack_count=pack_count,
+        n=len(jpeg_images), n_minus_1=len(jpeg_images) - 1,
+    )
+    schema: type[BaseModel] = GeminiVerdict
+    if closeups is not None:
+        if len(closeups) != len(jpeg_images):
+            raise VerifyError("closeups must have one list per candidate")
+        k = max((len(c) for c in closeups), default=0)
+        if k:
+            user_prompt += CLOSEUP_ADDENDUM.format(k=k)
+            schema = DetailedGeminiVerdict
+    labelled: list[tuple[str, bytes]] = []
+    for i, jpeg in enumerate(jpeg_images):
+        crops = closeups[i] if closeups is not None else []
+        labelled.append((f"candidate_{i}:" if not crops else f"candidate_{i} (full photo):", jpeg))
+        for j, crop in enumerate(crops):
+            labelled.append((f"candidate_{i} close-up {j + 1} of {len(crops)} (same photo, enlarged):", crop))
+    return user_prompt, labelled, schema
+
+
+def verdict_from_parsed(parsed, n_candidates: int) -> Verdict:
+    """GeminiVerdict / DetailedGeminiVerdict -> Verdict, rejecting a pick
+    that points outside the candidates sent."""
+    if parsed.best_index is not None and not (0 <= parsed.best_index < n_candidates):
+        raise VerifyError(f"Gemini returned out-of-range best_index: {parsed.best_index!r}")
+    return Verdict(
+        best_index=parsed.best_index,
+        confidence=parsed.confidence,
+        reason=_summarize(parsed),
+        required=parsed.required.model_dump(),
+        observations=[c.model_dump() for c in parsed.candidates],
+    )
+
+
 def select_best(
     product_name: str,
     jpeg_images: list[bytes],
     unit_size: str = "",
     pack_count: int = 1,
     trace_out: dict | None = None,
+    closeups: list[list[bytes]] | None = None,
+    model: str | None = None,
 ) -> Verdict:
     """Send all shortlisted candidate images + the product's catalogue
     attributes to Gemini in one call; it picks the single best match (or none).
@@ -436,26 +523,22 @@ def select_best(
         raise VerifyError("select_best called with no candidate images")
 
     client = _get_client()
-
-    user_prompt = USER_PROMPT.format(
-        name=product_name,
-        unit_size=unit_size,
-        pack_count=pack_count,
-        n=len(jpeg_images),
-        n_minus_1=len(jpeg_images) - 1,
-    )
-
+    model = model or config.GEMINI_VISION_MODEL
+    user_prompt, labelled, schema = build_contents(
+        product_name, jpeg_images, unit_size, pack_count, closeups)
     contents: list = [user_prompt]
-    for i, jpeg_bytes in enumerate(jpeg_images):
-        contents.append(f"candidate_{i}:")
-        contents.append(_jpeg_bytes_to_image(jpeg_bytes))
+    for label, jpeg in labelled:
+        contents.append(label)
+        contents.append(_jpeg_bytes_to_image(jpeg))
 
     if trace_out is not None:
-        trace_out["model"] = config.GEMINI_VISION_MODEL
+        trace_out["model"] = model
         trace_out["temperature"] = config.VERIFY_TEMPERATURE
         trace_out["system_prompt"] = SYSTEM_PROMPT
         trace_out["user_prompt"] = user_prompt
         trace_out["candidate_count"] = len(jpeg_images)
+        if closeups is not None:
+            trace_out["closeups_per_candidate"] = [len(c) for c in closeups]
 
     # Retry transient failures. A long run reliably meets 503 "Deadline
     # expired" and socket errors from the API side; without this a single blip
@@ -464,7 +547,7 @@ def select_best(
         system_instruction=SYSTEM_PROMPT,
         temperature=config.VERIFY_TEMPERATURE,
         response_mime_type="application/json",
-        response_schema=GeminiVerdict,
+        response_schema=schema,
         # Without this, a request that hangs on a dead connection (no
         # response, no exception) blocks forever -- the retry loop below
         # only helps once something actually raises. Confirmed live
@@ -477,7 +560,7 @@ def select_best(
     for attempt in range(config.VERIFY_MAX_ATTEMPTS):
         try:
             response = client.models.generate_content(
-                model=config.GEMINI_VISION_MODEL,
+                model=model,
                 contents=contents,
                 config=request_config,
             )
@@ -510,17 +593,7 @@ def select_best(
     parsed = response.parsed
     if parsed is None:
         raise VerifyError(f"Gemini returned no parsed verdict: {response.text!r}")
-
-    if parsed.best_index is not None and not (0 <= parsed.best_index < len(jpeg_images)):
-        raise VerifyError(f"Gemini returned out-of-range best_index: {parsed.best_index!r}")
-
-    verdict = Verdict(
-        best_index=parsed.best_index,
-        confidence=parsed.confidence,
-        reason=_summarize(parsed),
-        required=parsed.required.model_dump(),
-        observations=[c.model_dump() for c in parsed.candidates],
-    )
+    verdict = verdict_from_parsed(parsed, len(jpeg_images))
 
     if trace_out is not None:
         trace_out["parsed_verdict"] = asdict(verdict)
@@ -609,3 +682,90 @@ def verify(
         pack_count=pack_count,
         trace_out=trace_out,
     )
+
+
+# --------------------------------------------------------------------------
+# Single-image confirmation (second-attempt runs)
+# --------------------------------------------------------------------------
+CONFIRM_PROMPT = """You are checking ONE product photo before it is published \
+in a wholesale catalogue.
+
+Catalogue row:
+- name: "{name}"
+- unit_size: "{unit_size}"
+- pack_count: {pack_count}
+
+Answer from what this photo actually shows:
+- shows_front: true only if the FRONT of the product or its pack is visible --
+  the side a shopper sees on the shelf, with the brand and product name. False
+  for the back or side panel, a nutrition or ingredients panel, a barcode or
+  shelf label, a text card, or a photo where the product is not the subject.
+- same_product: true only if the brand, product and variant (flavour, scent,
+  colour, strength) match the row. A different variant of the same brand is
+  false. Missing size text alone is not a reason for false.
+- seen: the brand, product and variant you can actually read, in a few words.
+- confidence: 0 to 1, how sure you are this photo correctly shows this product."""
+
+
+class Confirmation(BaseModel):
+    shows_front: bool
+    same_product: bool
+    seen: str
+    confidence: float
+
+
+def confirm_choice(
+    product_name: str,
+    jpeg_bytes: bytes,
+    unit_size: str = "",
+    pack_count: int = 1,
+) -> Confirmation:
+    """Show the model only the chosen photo and ask whether it really is the
+    front of this product.
+
+    Exists because judging many candidates in one call can go wrong in a way
+    the rubric can't see: on a 19-candidate call the model's notes described a
+    correct front-of-bag photo while its pick pointed at the back of the bag.
+    One photo per call leaves nothing to mix up. Raises VerifyError on failure.
+    """
+    prompt = CONFIRM_PROMPT.format(name=product_name, unit_size=unit_size, pack_count=pack_count)
+    request_config = types.GenerateContentConfig(
+        temperature=config.VERIFY_TEMPERATURE,
+        response_mime_type="application/json",
+        response_schema=Confirmation,
+        http_options=types.HttpOptions(timeout=config.VERIFY_TIMEOUT_MS),
+    )
+    last_error: Exception | None = None
+    for attempt in range(config.VERIFY_MAX_ATTEMPTS):
+        try:
+            response = _get_client().models.generate_content(
+                model=config.GEMINI_VISION_MODEL,
+                contents=[prompt, _jpeg_bytes_to_image(jpeg_bytes)],
+                config=request_config,
+            )
+            if response.parsed is None:
+                raise VerifyError(f"no parsed confirmation: {response.text!r}"[:300])
+            return response.parsed
+        except Exception as exc:
+            last_error = exc
+            if not _is_retryable(exc) or attempt == config.VERIFY_MAX_ATTEMPTS - 1:
+                break
+            time.sleep(config.VERIFY_RETRY_BACKOFF * (2**attempt))
+    raise VerifyError(f"confirmation request failed: {last_error}")
+
+
+def confirmation_order(verdict: Verdict) -> list[int]:
+    """The model's pick first, then every other candidate it marked eligible
+    with all gates passed, best tier and photo quality first."""
+    order: list[int] = []
+    if verdict.best_index is not None:
+        order.append(verdict.best_index)
+    gates = ("flavour_ok", "container_ok", "size_ok", "packcount_ok", "clean_ok")
+    rest = [
+        o for o in verdict.observations
+        if o.get("eligible") and all(o.get(g) for g in gates)
+        and isinstance(o.get("index"), int) and o["index"] not in order
+    ]
+    rest.sort(key=lambda o: (o.get("tier") or 9, not o.get("is_studio_shot", True),
+                             not o.get("label_legible", True)))
+    return order + [o["index"] for o in rest]

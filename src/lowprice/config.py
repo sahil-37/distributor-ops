@@ -70,6 +70,55 @@ SEARCH_TIMEOUT_SECONDS = 15
 SLEEP_BETWEEN = 0.5  # seconds paced between real network calls (search + verify)
 
 # --------------------------------------------------------------------------
+# Wider search (resource_issues.py: second attempt for products with issues)
+# --------------------------------------------------------------------------
+# A first pass runs one query and judges its top 10. For products that came
+# back with no match or a flagged pick, a second pass asks a text model to
+# rewrite the catalogue shorthand into retail-style queries, runs each, and
+# judges the merged, de-duplicated results together.
+#
+# Per product that is one text-model call, up to ENHANCED_MAX_QUERIES Serper
+# requests (one credit each at num <= 10), and one vision call over at most
+# ENHANCED_MAX_VERIFY images -- roughly 3x the search cost and 2x the image
+# tokens of a first pass.
+QUERY_ENHANCER_MODEL = os.environ.get("QUERY_ENHANCER_MODEL", GEMINI_VISION_MODEL)
+ENHANCED_MAX_QUERIES = 3  # including the plain normalized query, which always runs first
+ENHANCED_PER_QUERY = 10
+ENHANCED_MAX_VERIFY = 20
+
+# --------------------------------------------------------------------------
+# Grid mode: screen many photos cheaply, judge a few closely (grid_pipeline.py)
+# --------------------------------------------------------------------------
+# Gemini bills a flat ~1,090 tokens per image at any size, by shrinking every
+# image to the same internal resolution. So sending more photos per call buys
+# coverage at the cost of detail, and the label's small print -- size,
+# variant, pack count -- is what gets lost first.
+#
+# Grid mode splits the job in two:
+#   screen: candidates as 2x2 grids, one small call per grid, asking only
+#           "could this be the right brand and kind of product?" Coarse
+#           enough to answer at tile size; variant and size are NOT judged.
+#   final : the few survivors at full size, each followed by enlarged
+#           close-ups, judged with the full rubric.
+# Queries: 10 results each is one Serper credit; more queries beat larger
+# pages for variety.
+GRID_MAX_QUERIES = 4          # including the plain normalized query
+GRID_PER_QUERY = 10
+GRID_MAX_CANDIDATES = 40
+GRID_TILE_PX = 512            # each tile; a 2x2 grid is 1024 px square
+GRID_MAX_FINALISTS = 6
+GRID_CLOSEUPS = 2             # enlarged crops per finalist
+GRID_DOWNLOAD_WORKERS = 12
+GRID_SCREEN_WORKERS = 5
+GRID_SCREEN_MODEL = os.environ.get("GRID_SCREEN_MODEL", GEMINI_VISION_MODEL)
+# The final pick decides quality and is one call per product, so it is the
+# place a stronger model is worth paying for. Same rubric either way. Chosen
+# 2026-10-22 on a 52-product comparison (compare_methods.py, checked by eye):
+# 30 correct / 0 wrong picks, against 26 / 3 with flash-lite as the final
+# model and 23 / 4 for the 20-photo single call.
+GRID_FINAL_MODEL = os.environ.get("GRID_FINAL_MODEL", "gemini-3.8-flash")
+
+# --------------------------------------------------------------------------
 # Pre-filter (process.py, free)
 # --------------------------------------------------------------------------
 # Resolution is deliberately NOT a filter. A small-but-correct product photo is

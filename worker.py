@@ -28,6 +28,7 @@ nothing breaks when the laptop is closed -- work simply waits.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import ipaddress
@@ -227,12 +228,11 @@ class App:
                       headers=self.h, timeout=60).raise_for_status()
 
     def heartbeat(self, wm_hash: str, note: str | None = None) -> None:
-        try:
+        # Liveness is a nicety; never let it stop real work.
+        with contextlib.suppress(requests.RequestException):
             requests.post(f"{self.base}/api/worker/heartbeat", json={
                 "worker_id": self.worker_id, "watermark_hash": wm_hash, "note": note},
                 headers=self.h, timeout=30)
-        except requests.RequestException:
-            pass  # liveness is a nicety; never let it stop real work
 
 
 def watermark_config_hash() -> str:

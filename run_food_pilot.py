@@ -26,6 +26,7 @@ from pathlib import Path
 
 from lowprice import config
 
+
 # Namespace for this run's outputs. --batch NAME gives each batch its own
 # manifest/library/traces so an earlier batch's verified results are never
 # overwritten by a later one. Parsed by hand here because these paths must be

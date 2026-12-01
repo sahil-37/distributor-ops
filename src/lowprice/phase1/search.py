@@ -128,3 +128,56 @@ def get_candidates(query: str, mock: bool = False, count: int = None) -> list[Ca
     candidates = search_images(query, count)
     time.sleep(config.SLEEP_BETWEEN)
     return candidates
+
+
+def merge_candidates(result_lists: list[list[Candidate]], limit: int) -> list[Candidate]:
+    """Interleave several queries' results, dropping repeat image URLs.
+
+    Round-robin rather than concatenation: each query's top hits are its most
+    relevant, so taking first-from-each, then second-from-each keeps every
+    query represented when the cap bites, instead of the first query's tail
+    crowding out the others' best results.
+    """
+    seen: set[str] = set()
+    merged: list[Candidate] = []
+    depth = max((len(r) for r in result_lists), default=0)
+    for i in range(depth):
+        for results in result_lists:
+            if i >= len(results):
+                continue
+            c = results[i]
+            key = c.url.split("?")[0].lower()
+            if not c.url or key in seen:
+                continue
+            seen.add(key)
+            merged.append(c)
+            if len(merged) >= limit:
+                return merged
+    return merged
+
+
+def get_candidates_multi(
+    queries: list[str], mock: bool = False, per_query: int = None, limit: int = None,
+    errors_out: list | None = None,
+) -> tuple[list[Candidate], list[int]]:
+    """Run each query and merge the results. Returns (candidates, hits per query).
+
+    One failed query does not sink the rest -- its error is appended to
+    errors_out. Only when every query fails is SearchError raised, so a
+    transient outage still surfaces as an error rather than as "no results".
+    """
+    per_query = per_query or config.ENHANCED_PER_QUERY
+    limit = limit or config.ENHANCED_MAX_VERIFY
+    result_lists: list[list[Candidate]] = []
+    failures: list[str] = []
+    for q in queries:
+        try:
+            result_lists.append(get_candidates(q, mock=mock, count=per_query))
+        except SearchError as exc:
+            failures.append(f"{q!r}: {exc}")
+            result_lists.append([])
+    if errors_out is not None:
+        errors_out.extend(failures)
+    if queries and len(failures) == len(queries):
+        raise SearchError("every query failed: " + "; ".join(failures)[:500])
+    return merge_candidates(result_lists, limit), [len(r) for r in result_lists]
