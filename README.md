@@ -21,8 +21,8 @@ product imagery, now live on the storefront their customers order from.
 | Accepted with a verified image | 5,290 (92%) |
 | Passed every check with nothing to flag | 1,691 |
 | Declined: no candidate was the right product | 254 |
-| Waiting for a human decision | 111 |
-| **Published to the live storefront** | **4,773** |
+| Waiting for a human decision | 83 |
+| **Published to the live storefront** | **4,801** |
 
 The first pass left 1,445 products with no image or a flagged one. A
 redesigned second pass ([below](#second-pass-look-at-more-photos-read-fewer-closely))
