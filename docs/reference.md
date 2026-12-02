@@ -1,4 +1,8 @@
-# Wholesale product-image automation
+# Product images: early design notes
+
+> Written at the start of the project, before the review app and the
+> publishing agent existed; kept for its detail on the first pass. For the
+> system as it runs now, see [image-sourcing.md](image-sourcing.md).
 
 Replaces the manual "search Google Images, hand-pick, download, upload to OMS"
 workflow with two decoupled programs and a human review gate between them:
@@ -20,10 +24,10 @@ product. Every design choice here is in service of that.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e ".[dev]"
 
-python pipeline.py --mock --limit 5
-python review.py
+python -m imagesourcing.pipeline --mock --limit 5
+python -m imagesourcing.review
 open review.html   # or just open the file in a browser
 ```
 
@@ -47,11 +51,11 @@ and the sample `products.csv`, producing `library/*.jpg` and `review.html`.
 3. Run:
 
 ```bash
-python pipeline.py --limit 20   # staged test on the first 20 rows
-python pipeline.py              # full run — auto-resumes if interrupted
-python pipeline.py --redo       # ignore the existing manifest, reprocess everything
-python pipeline.py --limit 5 -v # staged test with full per-stage logging to stdout
-python review.py                # regenerate review.html from the manifest
+python -m imagesourcing.pipeline --limit 20   # staged test on the first 20 rows
+python -m imagesourcing.pipeline              # full run — auto-resumes if interrupted
+python -m imagesourcing.pipeline --redo       # ignore the existing manifest, reprocess everything
+python -m imagesourcing.pipeline --limit 5 -v # staged test with full per-stage logging to stdout
+python -m imagesourcing.review                # regenerate review.html from the manifest
 ```
 
 **Run a staged subset first.** Each product costs one Serper search plus one
@@ -184,9 +188,9 @@ product) and regenerates pixels around (not of) third-party product
 photography, so it's off by default:
 
 ```bash
-python pipeline.py --enhance             # enhance all accepted/review products
-python pipeline.py --enhance --limit 5   # staged test
-python pipeline.py --enhance --redo      # re-enhance even if already done
+python -m imagesourcing.pipeline --enhance             # enhance all accepted/review products
+python -m imagesourcing.pipeline --enhance --limit 5   # staged test
+python -m imagesourcing.pipeline --enhance --redo      # re-enhance even if already done
 ```
 
 Requires `GEMINI_API_KEY` and a `logo.png` in the project root.
@@ -220,7 +224,7 @@ credentials come only from environment variables.
 ## Testing without credentials
 
 ```bash
-python pipeline.py --mock --limit 5
+python -m imagesourcing.pipeline --mock --limit 5
 ```
 
 `--mock` uses `search.py`'s mock mode (reads `work/mock_images/index.json`,

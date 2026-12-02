@@ -19,12 +19,12 @@ review_*.html
 *.log
 
 # --- Web app ---
-app/node_modules/
-app/.next/
-app/.env.local
-app/next-env.d.ts
-app/tsbuildinfo
-app/*.tsbuildinfo
+web/node_modules/
+web/.next/
+web/.env.local
+web/next-env.d.ts
+web/tsbuildinfo
+web/*.tsbuildinfo
 .vercel
 
 # --- Python ---

@@ -1,8 +1,11 @@
 # What broke, and what changed because of it
 
-Production failures from running the agent over a ~5,700-SKU catalogue, in
-roughly the order they happened. Each entry lists what was seen, the cause,
-the fix, and what now guards against it.
+Failures from running both tools in production, in roughly the order they
+happened. Each entry lists what was seen, the cause, the fix, and what now
+guards against it. Product Images first (a ~5,700-SKU catalogue), then Excise
+Returns.
+
+# Product Images
 
 ## Judging
 
@@ -127,7 +130,74 @@ the fix, and what now guards against it.
   the layout.
 - **Fix:** one import.
 
-## Still open
+# Excise Returns
+
+### Quantities written as text
+- **Seen:** diffing a generated Schedule A against a return filed by hand:
+  every value matched by eye, but the schedule's totals came out wrong.
+- **Cause:** cigarette counts and invoice numbers were written as strings, so
+  the spreadsheet's sums skipped them.
+- **Fix:** written as numbers; the e-cigarette side converts quantity and
+  price columns the same way.
+- **Guard:** `test_schedule_a_is_written_as_numbers_and_keeps_hand_entered_rows`,
+  `test_quantities_and_prices_are_numbers_not_text`.
+- **Lesson:** compare output with real filed returns, not with expectations.
+
+### The parser was chosen by file name
+- **Seen:** an invoice saved under a different name produced nothing, with no
+  error.
+- **Cause:** vendor detection looked at the download's file name.
+- **Fix:** the vendor is identified from the invoice text; the file name is a
+  fallback only when the text is unreadable, and when it carries an invoice
+  number it is cross-checked against the printed one.
+- **Guard:** `test_vendor_comes_from_the_text_not_the_file_name`.
+
+### A highlight on the wrong copy of a value
+- **Seen:** on a Philip Morris credit memo, the "invoice date" box sat on
+  `CANCELS INVOICE … DATED 07/16/2026` halfway down the page, not on the date
+  under "Date of Document". The value was right; the box was not.
+- **Cause:** the box was placed on the first occurrence of the value in the
+  text stream, and a credit memo prints the same date twice.
+- **Fix:** each box goes on the occurrence nearest its printed label. Rerun
+  over all 126 real invoices: every value identical, one box moved.
+- **Guard:** `test_highlight_sits_under_its_label_not_on_a_repeat`.
+- **Lesson:** the boxes are what a reviewer trusts, so they need tests of
+  their own, not just the values.
+
+### Making shareable samples
+Two flaws in the redaction tool, both caught by its own checks before
+anything was published:
+- **Redacting one address line wiped the lines around it.** Text boxes are
+  taller than the line spacing on the Philip Morris and RJR layouts, and
+  redaction removes every glyph its box touches. Now only the middle band of
+  each line is redacted, and the tool refuses to write a sample unless the
+  original and the sample hold exactly the same words once the substitutions
+  are applied.
+- **An account number was matched inside a longer figure on the next line.**
+  A search clipped to one word's box reached into the line below. Hits must now
+  sit on the matched word's own line.
+- **The first sample set hid who the buyer was, but not what it bought.**
+  Invoice, order and purchase-order numbers and every price were left as
+  printed. None of them names the distributor, but a manufacturer could look
+  an invoice number up, and the prices are the distributor's costs. They are
+  now all made up: reference numbers of the same length, amounts scaled by a
+  random factor per invoice. The parser reads some fields in the order the
+  text is stored in the PDF, and a redacted value is rewritten at the end of
+  that order, so the first attempt lost the ITG and Philip Morris invoice
+  numbers; the extraction check caught it. Same-length values are now edited
+  inside the page's own text strings, which keeps their order, font and
+  position.
+- **Guard:** `tests/excise/test_redact_samples.py`, on a synthetic PDF with
+  tightly packed lines.
+
+# Platform
+
+### `make upload` published for real
+- **Seen:** the Makefile said "dry run by default", but nothing set the dry-run
+  flag, so a bare `make upload` would have written to the live storefront.
+- **Fix:** `DRY ?= 1`; going live needs an explicit `make upload DRY=`.
+
+# Still open
 
 - **Wrong brand or item, confidently.** A random spot check of rule-selected
   images found about 1 in 6 wrong: a guitar slide for a "pipe slider", a car

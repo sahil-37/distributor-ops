@@ -1,17 +1,17 @@
 # data/
 
-The real catalogue exports and the distributor's logo are confidential and are
-not part of this repository. What is here instead:
+Inputs for the product-image pipeline. The real catalogue exports go here and
+are never committed (see `.gitignore`).
 
 | File | What it is |
 |---|---|
-| `sample_catalogue.csv` | Ten made-up rows in the same shape as the real export (`Item Number`, `Pack`, `Size / UOM`, `Description`, `Retail`, `Price`). Item numbers and prices are invented. |
-| `logo.png` | A placeholder watermark. Replace it with your own logo. |
+| `logo.png` | A placeholder watermark. The distributor's own logo is confidential; replace this with yours. |
 
-Point the pipeline at the sample with:
+A made-up catalogue to try the pipeline with is in
+[`samples/catalogue.csv`](../samples/catalogue.csv):
 
 ```bash
-INPUT_CSV=data/sample_catalogue.csv make source LIMIT=3
+INPUT_CSV=samples/catalogue.csv make source LIMIT=3
 ```
 
-Any `.csv` or `.xlsx` export with those column names works the same way.
+Any `.csv` or `.xlsx` export with the same column names works the same way.
